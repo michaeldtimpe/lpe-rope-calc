@@ -12,6 +12,20 @@ NTK-aware theta values for context extension. Sources scanned by default:
 
 No third-party dependencies.
 """
+
+"""
+pe_scan.py — Scan local model installs for positional-encoding metadata.
+
+Detects RoPE vs learned PE, extracts theta/base context/scaling, and suggests
+NTK-aware theta values for context extension. Sources scanned by default:
+
+  - Ollama:     ~/.ollama/models
+  - LM Studio:  ~/.lmstudio/models, ~/.cache/lm-studio/models
+  - llama.cpp / MLX / HF: ~/.cache/huggingface/hub
+  - Extra:      --path <dir> (repeatable)
+
+No third-party dependencies.
+"""
 from __future__ import annotations
 
 import argparse
