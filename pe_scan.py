@@ -11,6 +11,11 @@ NTK-aware theta values for context extension. Sources scanned by default:
   - Extra:      --path <dir> (repeatable)
 
 No third-party dependencies.
+
+This module provides functionality to scan local model installations for
+positional encoding metadata, including RoPE vs learned PE detection,
+theta/base context/scaling extraction, and NTK-aware theta value suggestions
+for context extension.
 """
 from __future__ import annotations
 
