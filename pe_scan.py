@@ -52,14 +52,19 @@ def _read_gguf_value(f, vtype: int) -> Any:
     raise ValueError(f"unknown gguf type {vtype}")
 
 
-def parse_gguf_metadata(path: Path) -> Optional[dict]:
+def parse_gguf_metadata(path: Path) -> tuple[Optional[dict], bool]:
+    """Parse GGUF header metadata.
+
+    Returns (metadata_dict, is_valid).  *is_valid* is True only when the file
+    is a valid GGUF v2+ with fully readable key-value metadata.
+    """
     try:
         with open(path, "rb") as f:
             if f.read(4) != GGUF_MAGIC:
-                return None
+                return (None, False)
             version = struct.unpack("<I", f.read(4))[0]
             if version < 2:
-                return None
+                return (None, False)
             _tensor_count = struct.unpack("<Q", f.read(8))[0]
             kv_count = struct.unpack("<Q", f.read(8))[0]
             meta: dict[str, Any] = {}
@@ -70,15 +75,15 @@ def parse_gguf_metadata(path: Path) -> Optional[dict]:
                 try:
                     val = _read_gguf_value(f, vtype)
                 except Exception:
-                    return meta
+                    return (meta, False)
                 # tokenizer arrays are huge — store a stub
                 if isinstance(val, list) and len(val) > 16:
                     meta[key] = f"<array len={len(val)}>"
                 else:
                     meta[key] = val
-            return meta
+            return (meta, True)
     except (OSError, struct.error):
-        return None
+        return (None, False)
 
 
 # ---------------------------------------------------------------------------
@@ -256,12 +261,13 @@ def build_suggestions(info: PEInfo) -> None:
 # ---------------------------------------------------------------------------
 
 
-def scan_ollama(root: Path) -> list[PEInfo]:
+def scan_ollama(root: Path) -> tuple[list[PEInfo], int]:
     out: list[PEInfo] = []
+    bad_count = 0
     manifests = root / "manifests"
     blobs = root / "blobs"
     if not manifests.exists() or not blobs.exists():
-        return out
+        return (out, 0)
     for mf in manifests.rglob("*"):
         if not mf.is_file():
             continue
@@ -287,9 +293,11 @@ def scan_ollama(root: Path) -> list[PEInfo]:
                 digest = layer.get("digest", "")
                 blob = blobs / digest.replace(":", "-")
                 if not blob.exists():
+                    bad_count += 1
                     continue
-                meta = parse_gguf_metadata(blob)
-                if meta is None:
+                meta, is_valid = parse_gguf_metadata(blob)
+                if not is_valid:
+                    bad_count += 1
                     continue
                 info = PEInfo(
                     source="ollama",
@@ -301,16 +309,18 @@ def scan_ollama(root: Path) -> list[PEInfo]:
                 build_suggestions(info)
                 out.append(info)
                 break
-    return out
+    return (out, bad_count)
 
 
-def scan_gguf_dir(root: Path, source: str) -> list[PEInfo]:
+def scan_gguf_dir(root: Path, source: str) -> tuple[list[PEInfo], int]:
     out: list[PEInfo] = []
+    bad_count = 0
     if not root.exists():
-        return out
+        return (out, 0)
     for path in root.rglob("*.gguf"):
-        meta = parse_gguf_metadata(path)
-        if meta is None:
+        meta, is_valid = parse_gguf_metadata(path)
+        if not is_valid:
+            bad_count += 1
             continue
         try:
             rel = path.relative_to(root)
@@ -365,12 +375,15 @@ def scan_hf_cache(root: Path) -> list[PEInfo]:
     return out
 
 
-def scan_lmstudio(root: Path) -> list[PEInfo]:
+def scan_lmstudio(root: Path) -> tuple[list[PEInfo], int]:
     """LM Studio mixes GGUF and MLX/safetensors model dirs."""
     out: list[PEInfo] = []
+    bad_count = 0
     if not root.exists():
-        return out
-    out += scan_gguf_dir(root, "lmstudio")
+        return (out, 0)
+    gguf_records, gguf_bad = scan_gguf_dir(root, "lmstudio")
+    out += gguf_records
+    bad_count += gguf_bad
     # Also pick up MLX/HF-format dirs (config.json + weights)
     for cfg in root.rglob("config.json"):
         parent = cfg.parent
@@ -491,21 +504,31 @@ def main() -> int:
                     help="Output/save format (default: console)")
     ap.add_argument("--no-default-paths", action="store_true",
                     help="Skip default Ollama/LM Studio/HF paths")
+    ap.add_argument("--strict", action="store_true",
+                    help="Exit with non-zero status if any scanned GGUF file has "
+                         "missing or unreadable header metadata")
     args = ap.parse_args()
 
     records: list[PEInfo] = []
+    bad_gguf_count = 0
 
     if not args.no_default_paths:
         for root in DEFAULT_PATHS["ollama"]:
-            records += scan_ollama(root)
+            recs, bad = scan_ollama(root)
+            records += recs
+            bad_gguf_count += bad
         for root in DEFAULT_PATHS["lmstudio"]:
-            records += scan_lmstudio(root)
+            recs, bad = scan_lmstudio(root)
+            records += recs
+            bad_gguf_count += bad
         for root in DEFAULT_PATHS["hf"]:
             records += scan_hf_cache(root)
 
     for p in args.path:
         root = Path(p).expanduser()
-        records += scan_gguf_dir(root, "path")
+        recs, bad = scan_gguf_dir(root, "path")
+        records += recs
+        bad_gguf_count += bad
         records += scan_hf_cache(root)
 
     # Dedupe by (source, path)
@@ -533,6 +556,15 @@ def main() -> int:
         print(f"\nSaved {args.format} report to {args.save}")
 
     print(f"\nTotal: {len(records)} model{'s' if len(records)!=1 else ''}")
+
+    if args.strict and bad_gguf_count > 0:
+        print(
+            f"\nError: {bad_gguf_count} GGUF file(s) had missing or unreadable "
+            "header metadata",
+            file=sys.stderr,
+        )
+        return 1
+
     return 0
 
 
