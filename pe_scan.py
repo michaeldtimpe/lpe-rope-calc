@@ -21,7 +21,7 @@ import struct
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 
 # ---------------------------------------------------------------------------
 # GGUF metadata reader (header only — does not load tensors)
