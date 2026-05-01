@@ -21,7 +21,7 @@ import struct
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, BinaryIO, Optional
 
 # ---------------------------------------------------------------------------
 # GGUF metadata reader (header only — does not load tensors)
@@ -30,7 +30,7 @@ from typing import Any, Optional
 GGUF_MAGIC = b"GGUF"
 
 
-def _read_gguf_value(f, vtype: int) -> Any:
+def _read_gguf_value(f: BinaryIO, vtype: int) -> Any:
     if vtype == 0:  return struct.unpack("<B", f.read(1))[0]
     if vtype == 1:  return struct.unpack("<b", f.read(1))[0]
     if vtype == 2:  return struct.unpack("<H", f.read(2))[0]
@@ -52,7 +52,7 @@ def _read_gguf_value(f, vtype: int) -> Any:
     raise ValueError(f"unknown gguf type {vtype}")
 
 
-def parse_gguf_metadata(path: Path) -> Optional[dict]:
+def parse_gguf_metadata(path: Path) -> Optional[dict[str, Any]]:
     try:
         with open(path, "rb") as f:
             if f.read(4) != GGUF_MAGIC:
@@ -107,7 +107,7 @@ class PEInfo:
     notes: list[str] = field(default_factory=list)
 
 
-def _pe_from_gguf(meta: dict) -> dict:
+def _pe_from_gguf(meta: dict[str, Any]) -> dict[str, Any]:
     """Pull RoPE/LPE fields out of a GGUF metadata dict."""
     arch = meta.get("general.architecture", "")
     out: dict[str, Any] = {"architecture": arch}
@@ -148,7 +148,7 @@ def _pe_from_gguf(meta: dict) -> dict:
     return out
 
 
-def _pe_from_hf_config(cfg_path: Path) -> dict:
+def _pe_from_hf_config(cfg_path: Path) -> dict[str, Any]:
     with open(cfg_path) as f:
         cfg = json.load(f)
     out: dict[str, Any] = {"architecture": cfg.get("model_type", "")}
