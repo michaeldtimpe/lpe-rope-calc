@@ -376,12 +376,13 @@ def build_suggestions(info: PEInfo) -> None:
 # ---------------------------------------------------------------------------
 
 
-def scan_ollama(root: Path) -> list[PEInfo]:
+def scan_ollama(root: Path) -> tuple[list[PEInfo], list[Path]]:
     out: list[PEInfo] = []
+    bad: list[Path] = []
     manifests = root / "manifests"
     blobs = root / "blobs"
     if not manifests.exists() or not blobs.exists():
-        return out
+        return out, bad
     for mf in manifests.rglob("*"):
         if not mf.is_file():
             continue
@@ -410,6 +411,7 @@ def scan_ollama(root: Path) -> list[PEInfo]:
                     continue
                 meta = parse_gguf_metadata(blob)
                 if meta is None:
+                    bad.append(blob)
                     continue
                 info = PEInfo(
                     source="ollama",
@@ -421,16 +423,18 @@ def scan_ollama(root: Path) -> list[PEInfo]:
                 build_suggestions(info)
                 out.append(info)
                 break
-    return out
+    return out, bad
 
 
-def scan_gguf_dir(root: Path, source: str) -> list[PEInfo]:
+def scan_gguf_dir(root: Path, source: str) -> tuple[list[PEInfo], list[Path]]:
     out: list[PEInfo] = []
+    bad: list[Path] = []
     if not root.exists():
-        return out
+        return out, bad
     for path in root.rglob("*.gguf"):
         meta = parse_gguf_metadata(path)
         if meta is None:
+            bad.append(path)
             continue
         try:
             rel = path.relative_to(root)
@@ -445,7 +449,7 @@ def scan_gguf_dir(root: Path, source: str) -> list[PEInfo]:
         )
         build_suggestions(info)
         out.append(info)
-    return out
+    return out, bad
 
 
 def scan_hf_cache(root: Path) -> list[PEInfo]:
@@ -485,12 +489,15 @@ def scan_hf_cache(root: Path) -> list[PEInfo]:
     return out
 
 
-def scan_lmstudio(root: Path) -> list[PEInfo]:
+def scan_lmstudio(root: Path) -> tuple[list[PEInfo], list[Path]]:
     """LM Studio mixes GGUF and MLX/safetensors model dirs."""
     out: list[PEInfo] = []
+    bad: list[Path] = []
     if not root.exists():
-        return out
-    out += scan_gguf_dir(root, "lmstudio")
+        return out, bad
+    gguf_records, gguf_bad = scan_gguf_dir(root, "lmstudio")
+    out += gguf_records
+    bad += gguf_bad
     # Also pick up MLX/HF-format dirs (config.json + weights)
     for cfg in root.rglob("config.json"):
         parent = cfg.parent
@@ -513,7 +520,7 @@ def scan_lmstudio(root: Path) -> list[PEInfo]:
         )
         build_suggestions(info)
         out.append(info)
-    return out
+    return out, bad
 
 
 # ---------------------------------------------------------------------------
@@ -657,21 +664,31 @@ def main() -> int:
                     help="Output/save format (default: console)")
     ap.add_argument("--no-default-paths", action="store_true",
                     help="Skip default Ollama/LM Studio/HF paths")
+    ap.add_argument("--strict", action="store_true",
+                    help="Exit non-zero if any scanned GGUF file has missing or "
+                         "unreadable header metadata")
     args = ap.parse_args()
 
     records: list[PEInfo] = []
+    bad_files: list[Path] = []
 
     if not args.no_default_paths:
         for root in DEFAULT_PATHS["ollama"]:
-            records += scan_ollama(root)
+            recs, bad = scan_ollama(root)
+            records += recs
+            bad_files += bad
         for root in DEFAULT_PATHS["lmstudio"]:
-            records += scan_lmstudio(root)
+            recs, bad = scan_lmstudio(root)
+            records += recs
+            bad_files += bad
         for root in DEFAULT_PATHS["hf"]:
             records += scan_hf_cache(root)
 
     for p in args.path:
         root = Path(p).expanduser()
-        records += scan_gguf_dir(root, "path")
+        recs, bad = scan_gguf_dir(root, "path")
+        records += recs
+        bad_files += bad
         records += scan_hf_cache(root)
 
     # Dedupe by (source, path)
@@ -699,6 +716,13 @@ def main() -> int:
         print(f"\nSaved {args.format} report to {args.save}")
 
     print(f"\nTotal: {len(records)} model{'s' if len(records)!=1 else ''}")
+
+    if args.strict and bad_files:
+        print(f"\nStrict mode: {len(bad_files)} GGUF file(s) with unreadable headers:")
+        for bf in bad_files:
+            print(f"  {bf}")
+        return 1
+
     return 0
 
 
