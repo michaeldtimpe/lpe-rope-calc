@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2025 Michael Timpe
 """
 pe_scan.py — Scan local model installs for positional-encoding metadata.
 
-Detects RoPE vs learned PE, extracts theta/base context/scaling, and suggests
-NTK-aware theta values for context extension. Sources scanned by default:
+Detects RoPE vs learned PE, extracts global/local theta, base context,
+sliding window, scaling type and YaRN/LongRoPE params, and suggests NTK-aware
+theta values for context extension. Sources scanned by default:
 
   - Ollama:     ~/.ollama/models
   - LM Studio:  ~/.lmstudio/models, ~/.cache/lm-studio/models
   - llama.cpp / MLX / HF: ~/.cache/huggingface/hub
   - Extra:      --path <dir> (repeatable)
+
+For multimodal configs (Gemma 3, Llama 4, etc.) text_config is promoted onto
+the top level. For arches whose MLX/quantized configs strip rope_theta /
+max_position_embeddings / rope_local_base_freq / sliding_window, fallback
+defaults from the upstream transformers *Config classes are applied (see
+HF_ARCH_DEFAULTS).
 
 No third-party dependencies.
 """
@@ -98,11 +107,24 @@ class PEInfo:
     base_context: Optional[int] = None
     rope_dim: Optional[int] = None
     head_dim: Optional[int] = None
+    # Some architectures (Gemma3, Llama 4, etc.) interleave global-attention
+    # layers with sliding-window/local-attention layers that use a *different*
+    # RoPE base. local_theta + sliding_window describe that local branch.
+    local_theta: Optional[float] = None
+    sliding_window: Optional[int] = None
     scaling_type: Optional[str] = None   # linear / yarn / dynamic / longrope / None
     scaling_factor: Optional[float] = None
     original_context: Optional[int] = None
     active_context: Optional[int] = None # = base_context * factor (if scaled)
     is_active_scaling: bool = False
+    # YaRN (attn_factor / beta_fast / beta_slow / mscale*) and LongRoPE
+    # (short_factor / long_factor summaries) extras, when the scaling type
+    # exposes them. Empty dict otherwise.
+    yarn_params: dict = field(default_factory=dict)
+    longrope_params: dict = field(default_factory=dict)
+    # M-RoPE (multimodal rotary, e.g. Qwen3.5 / Qwen2-VL) keys: mrope_section
+    # (per-axis rotation budget) and mrope_interleaved.
+    mrope_params: dict = field(default_factory=dict)
     suggestions: dict = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
@@ -125,6 +147,14 @@ def _pe_from_gguf(meta: dict) -> dict:
     s_factor = meta.get(f"{arch}.rope.scaling.factor")
     s_orig = meta.get(f"{arch}.rope.scaling.original_context_length")
 
+    # Dual-theta (Gemma3, etc.) and sliding window. llama.cpp's converter emits
+    # these under arch-prefixed keys when present; absent on older arches.
+    local_theta = meta.get(f"{arch}.rope.freq_base_local")
+    sliding_window = (
+        meta.get(f"{arch}.attention.sliding_window")
+        or meta.get(f"{arch}.attention.local_attention_window")
+    )
+
     if theta is not None:
         out["pe_type"] = "RoPE"
     elif arch in {"gpt2", "bert"}:
@@ -137,6 +167,10 @@ def _pe_from_gguf(meta: dict) -> dict:
     out["rope_dim"] = int(rope_dim) if rope_dim is not None else None
     if head_dim:
         out["head_dim"] = int(head_dim)
+    if local_theta is not None:
+        out["local_theta"] = float(local_theta)
+    if sliding_window is not None:
+        out["sliding_window"] = int(sliding_window)
 
     if s_type and s_type != "none":
         out["scaling_type"] = str(s_type)
@@ -145,16 +179,64 @@ def _pe_from_gguf(meta: dict) -> dict:
         out["scaling_factor"] = float(s_factor)
     if s_orig:
         out["original_context"] = int(s_orig)
+
+    if str(s_type).lower() == "yarn":
+        yarn = {}
+        for k in ("attn_factor", "beta_fast", "beta_slow"):
+            v = meta.get(f"{arch}.rope.scaling.{k}")
+            if v is not None:
+                yarn[k] = v
+        if yarn:
+            out["yarn_params"] = yarn
     return out
+
+
+# Defaults for architectures where MLX/quantized configs commonly strip
+# rope_theta / max_position_embeddings and rely on transformers class defaults.
+# Values mirror the upstream transformers *Config classes. rope_local_base_freq
+# and sliding_window apply to architectures with split global/local attention.
+HF_ARCH_DEFAULTS: dict[str, dict[str, Any]] = {
+    "gemma3":      {"rope_theta": 1_000_000.0, "max_position_embeddings": 131_072,
+                    "rope_local_base_freq": 10_000.0, "sliding_window": 1_024},
+    "gemma3_text": {"rope_theta": 1_000_000.0, "max_position_embeddings": 131_072,
+                    "rope_local_base_freq": 10_000.0, "sliding_window": 1_024},
+    "gemma2":      {"rope_theta": 10_000.0,    "max_position_embeddings": 8_192,
+                    "sliding_window": 4_096},
+    "gemma":       {"rope_theta": 10_000.0,    "max_position_embeddings": 8_192},
+}
 
 
 def _pe_from_hf_config(cfg_path: Path) -> dict:
     with open(cfg_path) as f:
         cfg = json.load(f)
+
+    # Multimodal/composite configs (Gemma3, Llama 4, etc.) nest the LM fields
+    # under text_config. Promote those onto the top level so the rest of the
+    # parser works uniformly. Preserve the outer model_type as the architecture.
+    if isinstance(cfg.get("text_config"), dict):
+        outer_model_type = cfg.get("model_type")
+        cfg = {**cfg, **cfg["text_config"]}
+        if outer_model_type:
+            cfg["model_type"] = outer_model_type
+
     out: dict[str, Any] = {"architecture": cfg.get("model_type", "")}
 
-    theta = cfg.get("rope_theta")
-    base_ctx = cfg.get("max_position_embeddings")
+    # transformers >=4.57 stores RoPE config under `rope_parameters` (a single
+    # block holding rope_theta + scaling/mrope details) instead of separate
+    # top-level rope_theta / rope_scaling fields. Treat it as the canonical
+    # source when present, falling back to the legacy keys.
+    rope_parameters = cfg.get("rope_parameters")
+    if isinstance(rope_parameters, dict):
+        if cfg.get("rope_theta") is None and "rope_theta" in rope_parameters:
+            cfg["rope_theta"] = rope_parameters["rope_theta"]
+        # rope_parameters subsumes rope_scaling. Only synthesize a scaling
+        # dict from it if no explicit rope_scaling was provided.
+        if cfg.get("rope_scaling") is None:
+            cfg["rope_scaling"] = rope_parameters
+
+    defaults = HF_ARCH_DEFAULTS.get(out["architecture"], {})
+    theta = cfg.get("rope_theta", defaults.get("rope_theta"))
+    base_ctx = cfg.get("max_position_embeddings", defaults.get("max_position_embeddings"))
     rope_scaling = cfg.get("rope_scaling")
     pos_emb_type = str(cfg.get("position_embedding_type", "")).lower()
 
@@ -189,6 +271,16 @@ def _pe_from_hf_config(cfg_path: Path) -> dict:
     out["head_dim"] = int(head_dim) if head_dim else None
     out["rope_dim"] = rope_dim
 
+    local_theta = cfg.get("rope_local_base_freq", defaults.get("rope_local_base_freq"))
+    # Some configs (Qwen2.5) declare sliding_window but disable it via
+    # use_sliding_window=False. Treat that as "no sliding window."
+    sw_enabled = cfg.get("use_sliding_window", True)
+    sliding_window = cfg.get("sliding_window", defaults.get("sliding_window"))
+    if local_theta is not None:
+        out["local_theta"] = float(local_theta)
+    if sliding_window is not None and sw_enabled:
+        out["sliding_window"] = int(sliding_window)
+
     if isinstance(rope_scaling, dict):
         rs_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
         rs_factor = rope_scaling.get("factor")
@@ -200,6 +292,34 @@ def _pe_from_hf_config(cfg_path: Path) -> dict:
             out["scaling_factor"] = float(rs_factor)
         if rs_orig:
             out["original_context"] = int(rs_orig)
+
+        mrope_section = rope_scaling.get("mrope_section")
+        if isinstance(mrope_section, list) and mrope_section:
+            mrope = {"section": [int(x) for x in mrope_section]}
+            if "mrope_interleaved" in rope_scaling:
+                mrope["interleaved"] = bool(rope_scaling["mrope_interleaved"])
+            out["mrope_params"] = mrope
+
+        if str(rs_type).lower() == "yarn":
+            yarn = {}
+            for k in ("attn_factor", "beta_fast", "beta_slow",
+                      "mscale", "mscale_all_dim", "extrapolation_factor"):
+                if k in rope_scaling and rope_scaling[k] is not None:
+                    yarn[k] = rope_scaling[k]
+            if yarn:
+                out["yarn_params"] = yarn
+        elif str(rs_type).lower() == "longrope":
+            lr = {}
+            sf = rope_scaling.get("short_factor")
+            lf = rope_scaling.get("long_factor")
+            if isinstance(sf, list) and sf:
+                lr["short_factor"] = {"len": len(sf), "min": float(min(sf)),
+                                      "max": float(max(sf))}
+            if isinstance(lf, list) and lf:
+                lr["long_factor"] = {"len": len(lf), "min": float(min(lf)),
+                                     "max": float(max(lf))}
+            if lr:
+                out["longrope_params"] = lr
     return out
 
 
@@ -424,8 +544,30 @@ def fmt_console(records: list[PEInfo]) -> str:
             lines.append(f"\n  {r.name}  [{r.pe_type}, {r.architecture or '?'}]")
             lines.append(f"    theta:        {theta}")
             lines.append(f"    trained ctx:  {base}    active ctx:   {active}    scaling: {scaling}")
+            if r.local_theta or r.sliding_window:
+                local_theta = f"{r.local_theta:,.0f}" if r.local_theta else "—"
+                sw = f"{r.sliding_window:,}" if r.sliding_window else "—"
+                lines.append(f"    local θ:      {local_theta}    sliding window: {sw}")
             if r.rope_dim:
                 lines.append(f"    rope dim: {r.rope_dim}")
+            if r.yarn_params:
+                kv = ", ".join(f"{k}={v}" for k, v in r.yarn_params.items())
+                lines.append(f"    yarn params: {kv}")
+            if r.longrope_params:
+                parts = []
+                for branch in ("short_factor", "long_factor"):
+                    s = r.longrope_params.get(branch)
+                    if s:
+                        parts.append(
+                            f"{branch}[len={s['len']}, "
+                            f"min={s['min']:.3f}, max={s['max']:.3f}]"
+                        )
+                lines.append(f"    longrope: {' '.join(parts)}")
+            if r.mrope_params:
+                section = r.mrope_params.get("section", [])
+                interleaved = r.mrope_params.get("interleaved")
+                il = f"  interleaved={interleaved}" if interleaved is not None else ""
+                lines.append(f"    mrope: section={section}{il}")
             if r.suggestions:
                 lines.append("    NTK-aware extension (no finetune required for 2x):")
                 for label, s in r.suggestions.items():
@@ -439,8 +581,14 @@ def fmt_console(records: list[PEInfo]) -> str:
 
 def fmt_markdown(records: list[PEInfo]) -> str:
     lines = ["# Positional-Encoding Scan Report", ""]
-    lines.append("| Source | Model | Type | Arch | Theta | Trained Ctx | Active Ctx | Scaling | NTK 2x θ | NTK 4x θ |")
-    lines.append("|---|---|---|---|---:|---:|---:|---|---:|---:|")
+    # New columns (Local θ, Sliding Win, Scaling Extras) are appended at the
+    # end so older consumers reading by column index for columns 1–10 keep
+    # working. Adding columns is an additive schema change.
+    lines.append(
+        "| Source | Model | Type | Arch | Theta | Trained Ctx | Active Ctx | "
+        "Scaling | NTK 2x θ | NTK 4x θ | Local θ | Sliding Win | Scaling Extras |"
+    )
+    lines.append("|---|---|---|---|---:|---:|---:|---|---:|---:|---:|---:|---|")
     for r in sorted(records, key=lambda x: (x.source, x.name)):
         theta = f"{r.base_theta:,.0f}" if r.base_theta else "—"
         train_ctx = r.original_context or r.base_context
@@ -453,9 +601,27 @@ def fmt_markdown(records: list[PEInfo]) -> str:
         )
         ntk2 = f"{r.suggestions['2x']['ntk_theta']:,.0f}" if r.suggestions else "—"
         ntk4 = f"{r.suggestions['4x']['ntk_theta']:,.0f}" if r.suggestions else "—"
+        local_theta = f"{r.local_theta:,.0f}" if r.local_theta else "—"
+        sw = f"{r.sliding_window:,}" if r.sliding_window else "—"
+        extras_bits = []
+        if r.yarn_params:
+            extras_bits.append("; ".join(f"{k}={v}" for k, v in r.yarn_params.items()))
+        if r.longrope_params:
+            for branch in ("short_factor", "long_factor"):
+                s = r.longrope_params.get(branch)
+                if s:
+                    extras_bits.append(
+                        f"{branch}[len={s['len']},"
+                        f"min={s['min']:.2f},max={s['max']:.2f}]"
+                    )
+        if r.mrope_params:
+            section = r.mrope_params.get("section", [])
+            extras_bits.append(f"mrope_section={section}")
+        extras = " · ".join(extras_bits) if extras_bits else "—"
         lines.append(
             f"| {r.source} | {r.name} | {r.pe_type} | {r.architecture} | "
-            f"{theta} | {base} | {active} | {scaling} | {ntk2} | {ntk4} |"
+            f"{theta} | {base} | {active} | {scaling} | {ntk2} | {ntk4} | "
+            f"{local_theta} | {sw} | {extras} |"
         )
     return "\n".join(lines) + "\n"
 

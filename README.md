@@ -44,6 +44,25 @@ For each model:
 - **Trained ctx** — pre-scaling context the model was trained with
 - **Active ctx** — currently configured maximum (post-scaling if applicable)
 - **Scaling** — `base` if no scaling, otherwise `<type>×<factor>` (e.g. `yarn×40.0`)
+- **Local θ + sliding window** — for split-attention architectures (Gemma 3,
+  Llama 4, etc.) the local-attention layers use a *different* RoPE base than
+  the global ones. `local θ` shows that secondary base; `sliding window` is
+  the local layer's attention span. Configs that declare `sliding_window` but
+  set `use_sliding_window: false` (e.g. Qwen 2.5) are correctly suppressed.
+- **YaRN params** — when scaling is YaRN, the additional knobs that govern
+  it (`attn_factor`, `beta_fast`, `beta_slow`, `mscale`, `mscale_all_dim`,
+  `extrapolation_factor`) are surfaced. Two YaRN models with the same
+  `factor` can behave very differently depending on these.
+- **LongRoPE summary** — for LongRoPE scaling (Phi-3.5+), the per-frequency
+  `short_factor` / `long_factor` arrays are summarized as `len`, `min`, `max`
+  rather than printed in full. Use `--format json` to see the raw arrays'
+  shape if you need to feed them downstream.
+- **M-RoPE** — for multimodal RoPE variants (Qwen 2-VL, Qwen 3.5, etc.) the
+  per-axis budget (`mrope_section`) and `mrope_interleaved` flag are surfaced
+  so you can confirm the model was loaded with the right rotation layout.
+- **Modern `rope_parameters` block** — transformers ≥ 4.57 stores `rope_theta`
+  and the scaling type inside a single `rope_parameters` dict (previously two
+  separate top-level keys). The scanner reads either layout.
 - **NTK-aware extension table** — suggested θ for 2× / 4× / 8× targets:
 
   ```
@@ -70,12 +89,22 @@ The trained-ctx column is what you should treat as the model's effective base
     theta:        10,000
     trained ctx:  4,096    active ctx:   163,840    scaling: yarn×40.0
     rope dim: 128
+    yarn params: beta_fast=32, beta_slow=1, mscale=1.0, mscale_all_dim=1.0
     NTK-aware extension (no finetune required for 2x):
       2x → ctx 8,192     theta 20,221.26
       4x → ctx 16,384    theta 40,889.94
       8x → ctx 32,768    theta 82,684.62
     note: Recommended ctx without finetune: ≤8192 via NTK (theta 20221.26).
           4x usable with YaRN.
+
+  mlx-community/gemma-3-27b-it-4bit  [RoPE, gemma3]
+    theta:        1,000,000
+    trained ctx:  131,072    active ctx:   131,072    scaling: linear×8.0
+    local θ:      10,000    sliding window: 1,024
+    rope dim: 128
+    NTK-aware extension (no finetune required for 2x):
+      2x → ctx 262,144    theta 2,022,126.17
+      ...
 ```
 
 ## Output formats
@@ -92,9 +121,20 @@ The trained-ctx column is what you should treat as the model's effective base
   fallback in `_pe_from_gguf`.
 - Non-LLM entries in the HF cache (TTS, vision-only) will show as `unknown`
   with no θ — expected.
-- LongRoPE configurations (Phi-3.5+) are detected as scaling but the per-band
-  θ adjustments aren't computed; only the scalar factor is shown.
+- LongRoPE configurations (Phi-3.5+) report a summary (`len` / `min` / `max`)
+  of the per-frequency factors, not the full arrays; the per-band θ
+  computation is not applied to NTK suggestions.
+- Some MLX/quantized configs strip `rope_theta`, `max_position_embeddings`,
+  `rope_local_base_freq`, and `sliding_window`. The scanner falls back to
+  the upstream `transformers` defaults for known architectures
+  (`HF_ARCH_DEFAULTS` in `pe_scan.py`). Add an entry there if you encounter
+  a new arch where the fields are missing.
+- The NTK suggestions are computed against the *global* θ. For dual-theta
+  models (Gemma 3, Llama 4) the local layers operate on a different base,
+  and extending context affects them differently — treat the suggestion as
+  a starting point for the global branch only.
 
 ## License
 
-Private project. Do not redistribute.
+Licensed under the [Apache License, Version 2.0](LICENSE). You may use,
+modify, and redistribute this code under the terms of that license.

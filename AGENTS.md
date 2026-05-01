@@ -63,6 +63,65 @@ If a new arch (e.g. `gemma4`, `llama4`) is showing up as `unknown`:
 When in doubt, check the model's `config.json` on Hugging Face to confirm
 the actual θ and trained context before hard-coding anything.
 
+### MLX/quantized configs that strip fields
+
+MLX-community repos and some quantized GGUFs drop fields that match the
+`transformers` class defaults (`rope_theta`, `max_position_embeddings`,
+`rope_local_base_freq`, `sliding_window`). The runtime fills them in from
+the model's `*Config` class.
+
+We mirror that behavior via `HF_ARCH_DEFAULTS` in `pe_scan.py`. When you add
+a new arch and notice it's missing θ or context in the report, add the
+defaults from the upstream transformers `*Config` *class definition* (not a
+specific checkpoint). Only add fields that are genuinely defaulted by the
+class — never invent values.
+
+### Multimodal / composite configs
+
+Gemma 3, Llama 4, and similar models nest LM fields under `text_config` in
+their `config.json`. `_pe_from_hf_config` promotes that subtree onto the
+top level before parsing, preserving the outer `model_type` as the
+architecture name. If you encounter a new layout (e.g. `language_config`,
+`llm_config`), add it to that promotion step rather than threading nested
+lookups through the function.
+
+### Dual-theta architectures
+
+Gemma 3 and similar split-attention designs use two RoPE bases — a global
+θ (`rope_theta`) for full-attention layers and a local θ
+(`rope_local_base_freq`) for sliding-window layers. Both are surfaced via
+the `local_theta` and `sliding_window` fields on `PEInfo`. NTK suggestions
+are computed against the *global* θ only; if a future task needs local-θ
+extension math, add it as a new helper next to `ntk_theta` and a parallel
+suggestion block — don't overload the existing one.
+
+### YaRN / LongRoPE extras
+
+YaRN exposes `attn_factor`, `beta_fast`, `beta_slow`, `mscale`,
+`mscale_all_dim`, and `extrapolation_factor` under `rope_scaling`. Those
+land in `PEInfo.yarn_params` when present. LongRoPE's `short_factor` and
+`long_factor` are summarized (length, min, max) in
+`PEInfo.longrope_params` rather than copied verbatim — the full arrays are
+large and noisy. If a downstream consumer needs them in full, expose a
+flag rather than always emitting them.
+
+### `rope_parameters` (transformers ≥ 4.57)
+
+Newer configs (e.g. Qwen 3.5 MoE) replace the separate top-level
+`rope_theta` and `rope_scaling` fields with a single `rope_parameters`
+block that holds both. `_pe_from_hf_config` reads it as a fallback when
+the legacy keys are absent: `rope_theta` is hoisted to the top level and
+the rest of the dict is used as the canonical `rope_scaling`. Don't
+duplicate the parsing — extend the existing rope_scaling branch instead.
+
+### M-RoPE (multimodal rotary)
+
+Qwen 2-VL, Qwen 3.5, and similar VL-capable models use M-RoPE, which
+splits the rotation budget across temporal/height/width axes via
+`mrope_section` (e.g. `[11, 11, 10]`) and may set `mrope_interleaved`.
+These land on `PEInfo.mrope_params`. We surface them informationally; the
+NTK suggestion math doesn't account for the multi-axis split.
+
 ### Adding a new source path
 
 Add the default path to the `DEFAULT_PATHS` dict and a corresponding scanner
@@ -100,6 +159,10 @@ Sanity checks the output should always pass:
 - For models with `is_active_scaling`, `active_ctx > trained_ctx`.
 - NTK 2× θ should be roughly `θ × 2^(d/(d-2))` ≈ `θ × 2.03` for `d=128`.
 - A known reference: Llama-3-8B → θ=500,000, trained ctx=8,192, d=128.
+- A known dual-theta reference: Gemma 3 27B → global θ=1,000,000, local
+  θ=10,000, sliding window=1,024.
+- Qwen 2.5 sets `sliding_window: 131072` but `use_sliding_window: false` —
+  the scanner must *not* show a sliding window for these models.
 
 When changing extractors, diff the JSON output (`--format json`) before and
 after to make sure no fields silently dropped.
