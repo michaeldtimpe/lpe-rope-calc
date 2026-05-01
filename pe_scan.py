@@ -30,6 +30,7 @@ import struct
 import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
+from io import BinaryIO
 from typing import Any, Optional
 
 # ---------------------------------------------------------------------------
@@ -39,7 +40,7 @@ from typing import Any, Optional
 GGUF_MAGIC = b"GGUF"
 
 
-def _read_gguf_value(f, vtype: int) -> Any:
+def _read_gguf_value(f: BinaryIO, vtype: int) -> Any:
     if vtype == 0:  return struct.unpack("<B", f.read(1))[0]
     if vtype == 1:  return struct.unpack("<b", f.read(1))[0]
     if vtype == 2:  return struct.unpack("<H", f.read(2))[0]
