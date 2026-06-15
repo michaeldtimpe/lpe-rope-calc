@@ -376,8 +376,9 @@ def build_suggestions(info: PEInfo) -> None:
 # ---------------------------------------------------------------------------
 
 
-def scan_ollama(root: Path) -> list[PEInfo]:
+def scan_ollama(root: Path) -> tuple[list[PEInfo], int]:
     out: list[PEInfo] = []
+    failed = 0
     manifests = root / "manifests"
     blobs = root / "blobs"
     if not manifests.exists() or not blobs.exists():
@@ -410,6 +411,7 @@ def scan_ollama(root: Path) -> list[PEInfo]:
                     continue
                 meta = parse_gguf_metadata(blob)
                 if meta is None:
+                    failed += 1
                     continue
                 info = PEInfo(
                     source="ollama",
@@ -421,10 +423,10 @@ def scan_ollama(root: Path) -> list[PEInfo]:
                 build_suggestions(info)
                 out.append(info)
                 break
-    return out
+    return out, failed
 
 
-def scan_gguf_dir(root: Path, source: str) -> list[PEInfo]:
+def scan_gguf_dir(root: Path, source: str) -> tuple[list[PEInfo], int]:
     out: list[PEInfo] = []
     if not root.exists():
         return out
@@ -657,6 +659,8 @@ def main() -> int:
                     help="Output/save format (default: console)")
     ap.add_argument("--no-default-paths", action="store_true",
                     help="Skip default Ollama/LM Studio/HF paths")
+    ap.add_argument("--strict", action="store_true",
+                    help="Exit non-zero if any GGUF file has missing or unreadable headers")
     args = ap.parse_args()
 
     records: list[PEInfo] = []
