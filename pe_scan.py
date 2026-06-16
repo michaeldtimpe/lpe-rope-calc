@@ -20,6 +20,21 @@ defaults from the upstream transformers *Config classes are applied (see
 HF_ARCH_DEFAULTS).
 
 No third-party dependencies.
+
+Functions:
+    parse_gguf_metadata: Parse GGUF metadata from a file
+    _pe_from_gguf: Extract PE info from GGUF metadata
+    _pe_from_hf_config: Extract PE info from Hugging Face config
+    ntk_theta: Calculate NTK-aware theta scaling
+    build_suggestions: Build NTK suggestions for PE info
+    scan_ollama: Scan Ollama model directory
+    scan_gguf_dir: Scan GGUF files in directory
+    scan_hf_cache: Scan Hugging Face cache directory
+    scan_lmstudio: Scan LM Studio model directory
+    fmt_console: Format output as console text
+    fmt_markdown: Format output as markdown table
+    fmt_json: Format output as JSON
+    main: Main entry point
 """
 from __future__ import annotations
 
