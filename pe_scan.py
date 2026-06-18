@@ -61,7 +61,7 @@ def _read_gguf_value(f, vtype: int) -> Any:
     raise ValueError(f"unknown gguf type {vtype}")
 
 
-def parse_gguf_metadata(path: Path) -> Optional[dict]:
+def parse_gguf_metadata(path: Path) -> Optional[dict[str, Any]]:
     try:
         with open(path, "rb") as f:
             if f.read(4) != GGUF_MAGIC:
