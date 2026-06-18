@@ -29,6 +29,7 @@ import os
 import struct
 import sys
 from dataclasses import dataclass, field, asdict
+from io import BinaryIO
 from pathlib import Path
 from typing import Any, Optional
 
